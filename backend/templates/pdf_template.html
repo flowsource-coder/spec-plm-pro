@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        @page {
+            margin: 1.5cm;
+            @bottom-right {
+                content: "Page " counter(page) " of " counter(pages);
+                font-size: 7pt;
+                color: #9ca3af;
+                font-weight: bold;
+            }
+        }
+        body {
+            font-family: 'Helvetica', 'Arial', sans-serif;
+            font-size: 9pt;
+            line-height: 1.5;
+            color: #111827;
+            margin: 0;
+            padding: 0;
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 3px solid #4338ca;
+            padding-bottom: 12px;
+            margin-bottom: 25px;
+        }
+        .company-name {
+            font-weight: 900;
+            font-size: 16pt;
+            color: #1e1b4b;
+            text-transform: uppercase;
+            letter-spacing: -0.025em;
+        }
+        .logo {
+            height: 45px;
+        }
+        .title-section {
+            text-align: center;
+            margin-bottom: 40px;
+        }
+        .title {
+            font-size: 28pt;
+            font-weight: 900;
+            margin: 0;
+            color: #111827;
+            letter-spacing: -0.05em;
+            text-transform: uppercase;
+        }
+        .subtitle {
+            font-size: 11pt;
+            color: #4b5563;
+            margin-top: 8px;
+            font-weight: 500;
+        }
+        .gen-date {
+            text-align: right;
+            font-size: 7pt;
+            color: #9ca3af;
+            font-weight: 800;
+            text-transform: uppercase;
+            margin-bottom: 10px;
+        }
+        h2 {
+            font-size: 11pt;
+            font-weight: 900;
+            text-transform: uppercase;
+            letter-spacing: 0.2em;
+            color: #4f46e5;
+            margin-top: 35px;
+            margin-bottom: 15px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-bottom: 20px;
+            border: 1px solid #f3f4f6;
+        }
+        th, td {
+            padding: 8px 10px;
+            text-align: left;
+            border-bottom: 1px solid #f3f4f6;
+        }
+        th {
+            background-color: #f9fafb;
+            font-size: 7pt;
+            font-weight: 900;
+            color: #6b7280;
+            text-transform: uppercase;
+        }
+        .text-center { text-align: center; }
+        .font-black { font-weight: 900; }
+        .val-text { color: #4338ca; font-weight: 800; }
+        
+        .list-group {
+            margin-left: 10px;
+            margin-bottom: 20px;
+            padding: 10px;
+            background: #f9fafb;
+            border-radius: 8px;
+        }
+        .list-item {
+            margin-bottom: 5px;
+            font-weight: 600;
+            color: #374151;
+            display: block;
+        }
+        .list-item::before {
+            content: "• ";
+            color: #4f46e5;
+        }
+
+        .visual-container {
+            margin: 20px 0;
+            padding: 15px;
+            background-color: #f5f7ff;
+            border-radius: 12px;
+        }
+        .visual-flex {
+            display: flex;
+            gap: 15px;
+        }
+        .visual-box {
+            flex: 1;
+            text-align: center;
+            background: white;
+            padding: 10px;
+            border: 1px solid #eef2ff;
+            border-radius: 10px;
+        }
+        .visual-box img {
+            max-width: 100%;
+            max-height: 150px;
+            object-fit: contain;
+        }
+
+        .curve-grid {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .curve-card {
+            width: 48%;
+            background: white;
+            border: 1px solid #f3f4f6;
+            padding: 5px;
+            text-align: center;
+        }
+        .curve-card img {
+            max-width: 100%;
+        }
+        
+        .section-break { page-break-before: always; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div class="company-name">{{ company }}</div>
+        {% if logo_base64 %}
+        <img class="logo" src="data:image/png;base64,{{ logo_base64 }}" />
+        {% endif %}
+    </div>
+
+    <div class="gen-date">Datasheet • {{ generated_date }}</div>
+
+    <div class="title-section">
+        <h1 class="title">{{ model_name }}</h1>
+        <p class="subtitle">Half Bridge IGBT Module Preliminary Datasheet</p>
+    </div>
+
+    {% for group_name, fields in data.items() %}
+        <h2>{{ group_name }}</h2>
+        
+        {% if 'Features' in group_name or 'Applications' in group_name %}
+            <div class="list-group">
+                {% for f in fields %}
+                    <span class="list-item">{{ f.key }}</span>
+                {% endfor %}
+            </div>
+        {% elif 'Summary' in group_name or 'Ratings' in group_name or 'Maximum' in group_name %}
+            <table>
+                <thead>
+                    <tr>
+                        <th>Parameter</th>
+                        <th>Symbol</th>
+                        <th>Conditions</th>
+                        <th class="text-center">Value</th>
+                        <th class="text-center">Unit</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for f in fields %}
+                    <tr>
+                        <td class="font-black">{{ f.key | safe_sub | safe }}</td>
+                        <td style="font-style: italic; color: #6b7280;">{{ f.symbol | safe_sub | safe }}</td>
+                        <td style="font-size: 8pt; color: #9ca3af;">{{ f.conditions | safe_sub | safe }}</td>
+                        <td class="text-center val-text">{{ f.value if not f.isRange else f.typ }}</td>
+                        <td class="text-center font-black">{{ f.unit }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+
+            {% if 'Summary' in group_name %}
+            <div class="visual-container">
+                <div class="visual-flex">
+                    {% if app_img_b64 %}
+                    <div class="visual-box">
+                        <img src="data:image/png;base64,{{ app_img_b64 }}" />
+                    </div>
+                    {% endif %}
+                    {% if circ_img_b64 %}
+                    <div class="visual-box">
+                        <img src="data:image/png;base64,{{ circ_img_b64 }}" />
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+            {% endif %}
+
+        {% else %}
+            <table>
+                <thead>
+                    <tr>
+                        <th>Parameter</th>
+                        <th>Symbol</th>
+                        <th>Conditions</th>
+                        <th class="text-center">Min</th>
+                        <th class="text-center">Typ</th>
+                        <th class="text-center">Max</th>
+                        <th class="text-center">Unit</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for f in fields %}
+                    <tr>
+                        <td class="font-black">{{ f.key | safe_sub | safe }}</td>
+                        <td style="font-style: italic; color: #6b7280;">{{ f.symbol | safe_sub | safe }}</td>
+                        <td style="font-size: 8pt; color: #9ca3af;">{{ f.conditions | safe_sub | safe }}</td>
+                        <td class="text-center">{{ f.min if f.isRange else '-' }}</td>
+                        <td class="text-center val-text">{{ f.typ if f.isRange else f.value }}</td>
+                        <td class="text-center">{{ f.max if f.isRange else '-' }}</td>
+                        <td class="text-center font-black">{{ f.unit }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% endif %}
+    {% endfor %}
+
+    {% if curves_b64 %}
+    <div class="section-break">
+        <h2>Characteristic Curves</h2>
+        <div class="curve-grid">
+            {% for img_b64 in curves_b64 %}
+            <div class="curve-card">
+                <img src="data:image/png;base64,{{ img_b64 }}" />
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    {% if outlines_b64 %}
+    <div class="section-break">
+        <h2>Package Outlines</h2>
+        <div style="text-align: center;">
+            {% for img_b64 in outlines_b64 %}
+            <img style="max-width: 95%; max-height: 500px;" src="data:image/png;base64,{{ img_b64 }}" />
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    {% if history %}
+    <div class="section-break">
+        <h2>Revision History</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Date</th>
+                    <th>Revision</th>
+                    <th>Changes</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for log in history %}
+                <tr>
+                    <td class="font-black">{{ log.date }}</td>
+                    <td class="text-center">REV {{ log.version }}</td>
+                    <td>{{ log.changes }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    <div class="footer">
+        {{ company }} | {{ web }} | {{ email }} | {{ address }}
+    </div>
+</body>
+</html>

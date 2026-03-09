@@ -1,0 +1,468 @@
+from typing import List, Optional
+from fastapi import FastAPI, Depends, HTTPException, Query, File, UploadFile
+from sqlmodel import Session, create_engine, select, SQLModel, delete
+from .models import Product, ProductBase, Category, CategoryBase, Template, TemplateBase, Revision, CompanyInfo, ProductImage, ProductRead, ChangeLog
+from docxtpl import DocxTemplate, InlineImage, RichText
+from docx.shared import Mm
+from fastapi.staticfiles import StaticFiles
+from datetime import datetime
+import shutil
+import os
+import base64
+import re
+import json
+from uuid import UUID
+from fpdf import FPDF
+from io import BytesIO
+
+app = FastAPI(title="Spec & PLM Tool")
+
+os.makedirs("uploads/brand", exist_ok=True)
+os.makedirs("uploads/products", exist_ok=True)
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+
+sqlite_file_name = "spec_tool.db"
+sqlite_url = f"sqlite:///{sqlite_file_name}"
+connect_args = {"check_same_thread": False}
+engine = create_engine(sqlite_url, connect_args=connect_args)
+
+def create_db_and_tables():
+    SQLModel.metadata.create_all(engine)
+
+def get_session():
+    with Session(engine) as session:
+        yield session
+
+@app.on_event("startup")
+def on_startup():
+    create_db_and_tables()
+    with Session(engine) as session:
+        existing = session.exec(select(CompanyInfo)).first()
+        if not existing:
+            session.add(CompanyInfo())
+            session.commit()
+
+# ============ PDF/DOCX PARSING ============
+
+def extract_text_from_pdf(file_bytes):
+    """Extract text from PDF - with better cleanup"""
+    try:
+        import pdfplumber
+        result = {"text": "", "tables": []}
+        with pdfplumber.open(BytesIO(file_bytes)) as pdf:
+            for page_num, page in enumerate(pdf.pages):
+                page_text = page.extract_text() or ""
+                
+                # Clean up: remove spaces between capital letters and numbers
+                # "A T S C M" -> "ATSCM", "1 2 0 0" -> "1200"
+                import re
+                
+                # First, try to collapse spaced patterns
+                # Pattern: Capital letter followed by space and capital letter
+                page_text = re.sub(r'([A-Z])\s+([A-Z])', r'\1\2', page_text)
+                # Pattern: Digit followed by space and digit
+                page_text = re.sub(r'(\d)\s+(\d)', r'\1\2', page_text)
+                # Multiple spaces
+                page_text = re.sub(r'\s{2,}', ' ', page_text)
+                
+                result["text"] += f"\n=== PAGE {page_num + 1} ===\n"
+                result["text"] += page_text + "\n"
+                
+                # Extract tables
+                tables = page.extract_tables()
+                if tables:
+                    for table in tables:
+                        result["tables"].append(table)
+        return result
+    except Exception as e:
+        return {"text": f"Error: {str(e)}", "tables": []}
+
+def extract_text_from_docx(file_bytes):
+    """Extract text from Word document"""
+    try:
+        from docx import Document
+        result = {"text": "", "tables": []}
+        doc = Document(BytesIO(file_bytes))
+        for para in doc.paragraphs:
+            if para.text.strip():
+                result["text"] += para.text + "\n"
+        for table in doc.tables:
+            for row in table.rows:
+                row_data = [cell.text.strip() if cell.text.strip() else "" for cell in row.cells]
+                result["text"] += "| " + " | ".join(row_data) + " |\n"
+                result["tables"].append(row_data)
+            result["text"] += "\n"
+        return result
+    except Exception as e:
+        return {"text": f"Error: {str(e)}", "tables": []}
+
+def parse_spec_sheet(extracted_data: dict) -> dict:
+    """Parse extracted text into structured sections"""
+    text = extracted_data.get("text", "")
+    
+    result = {
+        "model_name": "",
+        "groups": []
+    }
+    
+    # Section definitions - map keywords to section names
+    section_defs = [
+        ("Product Summary", ["product summary", "key features", "key specifications"]),
+        ("Features", ["features", "benefits", "product features"]),
+        ("Key Applications", ["applications", "potential applications", "typical applications", "key applications"]),
+        ("Maximum Ratings", ["maximum ratings", "absolute maximum ratings", "rated values"]),
+        ("Electrical Characteristics", ["electrical characteristics", "static characteristics", "dynamic characteristics", "on characteristics", "switching characteristics"]),
+        ("Mechanical Characteristics", ["mechanical features", "mechanical specifications", "insulation coordination", "thermal characteristics"]),
+        ("Characteristic Curves", ["characteristic curves", "curves", "performance curves", "waveforms"]),
+        ("Package Outline", ["package outline", "package dimensions", "mechanical data", "drawing"]),
+        ("Revision History", ["revision history", "change log", "revisions", "version history"]),
+        ("Disclaimer", ["disclaimer", "terms", "conditions", "warning", "notice"]),
+    ]
+    
+    # Find all section positions
+    sections_found = []
+    for section_name, keywords in section_defs:
+        for keyword in keywords:
+            pattern = re.compile(re.escape(keyword), re.IGNORECASE)
+            matches = list(pattern.finditer(text))
+            if matches:
+                # Use first match
+                sections_found.append({
+                    "name": section_name,
+                    "pos": matches[0].start()
+                })
+                break
+    
+    # Sort by position
+    sections_found.sort(key=lambda x: x["pos"])
+    
+    # Extract content for each section
+    for i, section in enumerate(sections_found):
+        start = section["pos"]
+        end = sections_found[i+1]["pos"] if i+1 < len(sections_found) else len(text)
+        section_text = text[start:end]
+        
+        # Parse parameters from this section
+        fields = parse_section_fields(section_text, section["name"])
+        
+        if fields:
+            result["groups"].append({
+                "name": section["name"],
+                "fields": fields
+            })
+    
+    return result
+
+def parse_section_fields(section_text: str, section_name: str) -> list:
+    """Parse parameters from a section of text"""
+    fields = []
+    seen_keys = set()
+    
+    # Split by newlines and table markers
+    lines = re.split(r'\n| \|\| ', section_text)
+    
+    for line in lines:
+        line = line.strip()
+        if not line or len(line) < 3:
+            continue
+        
+        # Skip headers and non-data
+        line_lower = line.lower()
+        if any(x in line_lower for x in ['=== page', 'chapter', 'section', 'figure']):
+            continue
+        if line.startswith('AT-') or 'AT-SEMI' in line:
+            continue
+            
+        # Try to parse as table row (has |) or space-separated
+        if '|' in line:
+            parts = [p.strip() for p in line.split('|')]
+            parts = [p for p in parts if p and p != '-']
+        else:
+            parts = line.split()
+        
+        if len(parts) < 2:
+            continue
+        
+        # Extract key (usually first meaningful text)
+        key = ""
+        for p in parts[:3]:
+            if re.match(r'^[A-Za-z]', p) and len(p) > 2:
+                if p.lower() not in ['min', 'max', 'typ', 'unit', 'note', 'values', 'parameter', 'symbol']:
+                    key = p
+                    break
+        
+        if not key or len(key) < 2:
+            continue
+        
+        key_lower = key.lower()
+        if key_lower in seen_keys:
+            continue
+        seen_keys.add(key_lower)
+        
+        # Find numeric values
+        numbers = []
+        for p in parts:
+            matches = re.findall(r'[\d\.]+', p)
+            if matches:
+                numbers.extend(matches)
+        
+        # Build field
+        field = {
+            "key": key,
+            "symbol": "",
+            "conditions": "",
+            "min": "",
+            "typ": "",
+            "max": "",
+            "unit": "",
+            "value": "",
+            "isRange": False
+        }
+        
+        # Assign based on section type
+        section_lower = section_name.lower()
+        
+        if numbers:
+            if len(numbers) >= 3:
+                field["min"] = numbers[0]
+                field["typ"] = numbers[1] if len(numbers) > 1 else ""
+                field["max"] = numbers[2] if len(numbers) > 2 else ""
+                field["isRange"] = True
+            elif len(numbers) >= 1:
+                field["typ"] = numbers[0]
+                if len(numbers) >= 2:
+                    field["max"] = numbers[1]
+                    field["isRange"] = True
+        
+        # Find unit
+        for p in parts:
+            if re.match(r'^[µumnkM]?[VvAaWwΩ℃°%]+$', p, re.IGNORECASE):
+                field["unit"] = p
+                break
+        
+        # Skip if no meaningful data
+        if not field["typ"] and not field["key"]:
+            continue
+            
+        fields.append(field)
+    
+    return fields[:50]
+
+def extract_field_from_line(parts: list, section_name: str) -> dict:
+    """Extract field information from a line of text"""
+    field = {
+        "key": "", "symbol": "", "conditions": "",
+        "min": "", "typ": "", "max": "", "unit": "", "value": "", "isRange": False
+    }
+    
+    # Try to identify parameter name (usually first part)
+    key_candidates = []
+    for part in parts[:3]:
+        # Skip if it's a number or unit
+        if re.match(r'^[\d\.\-\+]+$', part):
+            continue
+        if part.lower() in ['min', 'max', 'typ', 'unit', 'v', 'a', 'w', '℃', '°c', 'vgs', 'vds', 'ids']:
+            continue
+        if len(part) > 1:
+            key_candidates.append(part)
+    
+    if not key_candidates:
+        return None
+    
+    field["key"] = key_candidates[0]
+    
+    # Look for numeric values
+    numbers = []
+    for part in parts:
+        match = re.search(r'([\d\.]+)', part)
+        if match:
+            numbers.append(match.group(1))
+    
+    # Categorize section type
+    section_lower = section_name.lower()
+    
+    if "maximum" in section_lower or "rating" in section_lower:
+        # Ratings - usually single value or range
+        if len(numbers) >= 1:
+            field["typ"] = numbers[0]
+            if len(numbers) >= 2:
+                field["max"] = numbers[-1]
+            field["isRange"] = len(numbers) >= 2
+    elif "electrical" in section_lower or "characteristic" in section_lower:
+        # Characteristics - could be min/typ/max
+        if len(numbers) >= 3:
+            field["min"] = numbers[0]
+            field["typ"] = numbers[1] if len(numbers) > 1 else ""
+            field["max"] = numbers[2] if len(numbers) > 2 else ""
+            field["isRange"] = True
+        elif len(numbers) >= 1:
+            field["typ"] = numbers[0]
+    else:
+        # Other sections - just take first number as value
+        if numbers:
+            field["value"] = numbers[0]
+            field["typ"] = numbers[0]
+    
+    # Try to find unit
+    for part in parts:
+        if re.match(r'^[µumnkM]?[VvAaWwΩ℃°]+$', part, re.IGNORECASE):
+            field["unit"] = part
+            break
+    
+    # Skip if key is too short or looks like header
+    if len(field["key"]) < 2:
+        return None
+    
+    return field
+
+# ============ PDF GENERATION ============
+
+class PDF(FPDF):
+    company_name = ""
+    web = ""
+    email = ""
+    address = ""
+    logo_path = None
+
+    def header(self):
+        if self.logo_path and os.path.exists(self.logo_path):
+            self.image(self.logo_path, 10, 8, 33)
+        self.set_font("helvetica", "B", 15)
+        self.cell(80)
+        self.cell(30, 10, self.company_name, 0, 0, "C")
+        self.ln(20)
+
+    def footer(self):
+        self.set_y(-15)
+        self.set_font("helvetica", "I", 8)
+        self.set_text_color(128)
+        self.cell(0, 10, f"{self.company_name} | {self.web} | {self.email} | Page {self.page_no()}/{{nb}}", 0, 0, "C")
+
+# ============ ROUTES ============
+
+@app.get("/categories", response_model=List[Category])
+def read_categories(session: Session = Depends(get_session)):
+    return session.exec(select(Category)).all()
+
+@app.post("/categories", response_model=Category)
+def create_category(category: CategoryBase, session: Session = Depends(get_session)):
+    db_cat = Category.from_orm(category)
+    session.add(db_cat); session.commit(); session.refresh(db_cat)
+    return db_cat
+
+@app.get("/products", response_model=List[ProductRead])
+def read_products(session: Session = Depends(get_session)):
+    return session.exec(select(Product)).all()
+
+@app.post("/products", response_model=Product)
+def create_product(product: ProductBase, category_id: int, session: Session = Depends(get_session)):
+    db_prod = Product.from_orm(product)
+    db_prod.category_id = category_id
+    session.add(db_prod); session.commit(); session.refresh(db_prod)
+    return db_prod
+
+@app.patch("/products/{product_id}", response_model=Product)
+def update_product(product_id: UUID, product_update: dict, session: Session = Depends(get_session)):
+    db_prod = session.get(Product, product_id)
+    if not db_prod: raise HTTPException(status_code=404, detail="Product not found")
+    for key, val in product_update.items(): setattr(db_prod, key, val)
+    session.add(db_prod); session.commit(); session.refresh(db_prod)
+    return db_prod
+
+@app.delete("/products/{product_id}")
+def delete_product(product_id: UUID, session: Session = Depends(get_session)):
+    db_prod = session.get(Product, product_id)
+    if not db_prod: raise HTTPException(status_code=404, detail="Product not found")
+    session.delete(db_prod); session.commit()
+    return {"ok": True}
+
+@app.post("/products/{product_id}/images")
+async def upload_image(product_id: UUID, title: str, image_type: str, file: UploadFile = File(...), session: Session = Depends(get_session)):
+    file_path = f"uploads/products/{product_id}_{file.filename}"
+    with open(file_path, "wb") as buffer: shutil.copyfileobj(file.file, buffer)
+    db_img = ProductImage(product_id=product_id, title=title, image_type=image_type, file_path=file_path)
+    session.add(db_img); session.commit()
+    return {"id": db_img.id, "path": file_path}
+
+@app.post("/parse-file")
+async def parse_file(file: UploadFile = File(...)):
+    content = await file.read()
+    filename = file.filename.lower()
+    
+    if filename.endswith('.pdf'):
+        data = extract_text_from_pdf(content)
+    elif filename.endswith('.docx'):
+        data = extract_text_from_docx(content)
+    else:
+        return {"error": "Only PDF/DOCX supported"}
+    
+    # Extract part number from text
+    import re
+    text = data.get("text", "")[:2000]
+    
+    # Common patterns for part numbers
+    part_patterns = [
+        r'\b([A-Z]{3,}\d+[A-Z0-9]+)\b',  # ATSCM1R4N120HBECM
+        r'Part\s*(?:No|Number)[:\s]*([A-Z0-9\-]+)',
+    ]
+    
+    model_name = ""
+    for pattern in part_patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            model_name = match.group(1)
+            break
+    
+    # Fallback to filename
+    if not model_name:
+        import os
+        model_name = os.path.splitext(file.filename)[0]
+    
+    parsed = parse_spec_sheet(data)
+    parsed["model_name"] = model_name
+    
+    return {"filename": file.filename, "parsed_data": parsed}
+
+@app.post("/products/{product_id}/generate")
+async def generate_docx(product_id: UUID, session: Session = Depends(get_session)):
+    prod = session.get(Product, product_id); company = session.exec(select(CompanyInfo)).first()
+    if not prod: raise HTTPException(status_code=404, detail="Product not found")
+    template_path = "template.docx"
+    if not os.path.exists(template_path):
+        from docx import Document
+        Document().save(template_path)
+    doc = DocxTemplate(template_path)
+    formatted_data = {}
+    for group_name, fields in prod.data.items():
+        formatted_fields = []
+        for f in fields:
+            item = { k: str(v) for k,v in f.items() }
+            formatted_fields.append(item)
+        formatted_data[group_name] = formatted_fields
+    context = { "model_name": prod.model_name, "status": prod.status, "version": prod.current_version, "generated_date": datetime.now().strftime("%Y-%m-%d"), "company": company.company_name, "email": company.contact_email, "web": company.website, "address": company.address, "data": formatted_data, "history": prod.changelogs }
+    if company.logo_path and os.path.exists(company.logo_path): context["logo"] = InlineImage(doc, company.logo_path, width=Mm(30))
+    doc.render(context); output_filename = f"spec_{prod.model_name}_{datetime.now().strftime('%Y%m%d%H%M%S')}.docx"; output_path = os.path.join("uploads", output_filename); doc.save(output_path)
+    session.add(Revision(product_id=prod.id, version_label=prod.current_version, snapshot_data=prod.data, generated_file_path=output_path)); session.commit()
+    return {"message": "Spec generated", "path": output_path}
+
+@app.post("/products/{product_id}/generate_pdf")
+async def generate_pdf(product_id: UUID, session: Session = Depends(get_session)):
+    prod = session.get(Product, product_id); company = session.exec(select(CompanyInfo)).first()
+    if not prod: raise HTTPException(status_code=404, detail="Product not found")
+    pdf = PDF(); pdf.company_name = company.company_name; pdf.web = company.website; pdf.email = company.contact_email; pdf.address = company.address
+    pdf.logo_path = company.logo_path if company.logo_path and os.path.exists(company.logo_path) else None
+    pdf.alias_nb_pages(); pdf.add_page(); pdf.set_font("helvetica", "B", 24); pdf.cell(0, 15, prod.model_name, 0, 1, "C")
+    output_filename = f"spec_{prod.model_name}_{datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
+    output_path = os.path.join("uploads", output_filename); pdf.output(output_path)
+    return {"message": "PDF generated", "path": output_path}
+
+@app.get("/company", response_model=CompanyInfo)
+def get_company(session: Session = Depends(get_session)):
+    return session.exec(select(CompanyInfo)).first()
+
+@app.patch("/company", response_model=CompanyInfo)
+def update_company(info: dict, session: Session = Depends(get_session)):
+    db_info = session.exec(select(CompanyInfo)).first()
+    for k, v in info.items(): setattr(db_info, k, v)
+    session.add(db_info); session.commit(); session.refresh(db_info)
+    return db_info
