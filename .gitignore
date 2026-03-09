@@ -8,3 +8,6 @@ node_modules/
 uploads/
 spec_tool.db
 
+*.env
+secrets.json
+
